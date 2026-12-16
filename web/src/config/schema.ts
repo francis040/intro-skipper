@@ -313,12 +313,6 @@ export const configSchema = {
         description:
             "为每一季选择：分析首集片头、忽略首集片头，或仅在剧集为动漫时忽略首集片头。",
     },
-    AnimePreviewFromCreditsEnd: {
-        kind: "checkbox",
-        label: "将动漫片尾后的内容设为预览",
-        description:
-            "启用后，如果未检测到预览，则从最后一段片尾的结尾到分集结束创建预览片段。也可在“时间戳 > 管理”中为任意季或剧集单独设置。",
-    },
     IntroStartOffset: {
         kind: "number",
         label: "片头开始偏移（秒）",
@@ -329,7 +323,7 @@ export const configSchema = {
     },
     IncludeIntroStartOffsetWhenSnapping: {
         kind: "checkbox",
-        label: "对齐至分集开头时也应用开始偏移",
+        label: "对齐至分集开头时也应用片头偏移",
         description:
             "启用后，当检测到的片头开始时间对齐至分集开头时，也应用片头开始偏移。",
     },
@@ -340,6 +334,28 @@ export const configSchema = {
         step: 0.5,
         description:
             "默认值：0。例如设为 3 时，将从片头结束前 3 秒处恢复播放。",
+    },
+    CreditsStartOffset: {
+        kind: "number",
+        label: "片尾开始偏移（秒）",
+        min: 0,
+        step: 1,
+        description:
+            "默认：0。例如设为 3，跳过前会先播放片尾的前 3 秒。",
+    },
+    CreditsEndOffset: {
+        kind: "number",
+        label: "片尾结束偏移（秒）",
+        min: 0,
+        step: 1,
+        description:
+            "默认：0。例如设为 3，播放会在片尾结束前 3 秒恢复。",
+    },
+    IncludeCreditsEndOffsetWhenSnapping: {
+        kind: "checkbox",
+        label: "对齐至分集结尾时也应用片尾偏移",
+        description:
+            "启用后，检测到的片尾结束时间对齐至分集结尾时，也会应用片尾结束偏移。",
     },
 
     // Black frame
@@ -403,13 +419,15 @@ export const configSchema = {
         kind: "regex",
         label: "片头",
         description: "输入用于识别片头章节的正则表达式。",
-        default: "(^|\\s)(Intro|Introduction|OP|Opening)" + PATTERN_TAIL,
+        default:
+            "(^[\\s0-9.\\u266A-]*|/\\s*)((Intro|Introduction)(\\s+Start)?:?$|(OP[0-9]*|Opening|Abertura|\\u30AA\\u30FC\\u30D7\\u30CB\\u30F3\\u30B0|(Main\\s+)?Titles?)(\\s+(Theme|Song|Music|Credits|Titles?|Sequences?|Start))?(?![\\s:]+End)\\s*($|[-\\u2013\\u2014/:(]))",
     },
     ChapterAnalyzerEndCreditsPattern: {
         kind: "regex",
         label: "片尾",
         description: "输入用于识别片尾章节的正则表达式。",
-        default: "(^|\\s)(Credits?|ED|Ending|Outro)" + PATTERN_TAIL,
+        default:
+            "(^[0-9.\\s\\u266A]*|[+,;:]\\s*)((The\\s+)?Credits?|(Mixed\\s+)?(ED[0-9]*(v[0-9]+)?|Ending)|Outro|Closing|Cast\\s+List|Abspann|Encerramento|\\u30A8\\u30F3\\u30C7\\u30A3\\u30F3\\u30B0)(\\s+(Theme|Song|Music|Start))?(?![\\s:]+End)\\s*($|:|[-\\u2013\\u2014]\\s)|(^|[^a-z])(End|Ending|Closing|Early|Final)\\s+(Credits?|Titles?)(?![a-z])(?![\\s:]+End)",
     },
     ChapterAnalyzerPreviewPattern: {
         kind: "regex",
@@ -424,8 +442,9 @@ export const configSchema = {
         label: "回顾",
         description: "输入用于识别回顾章节的正则表达式。",
         default:
-            "(^|\\s)(Re?cap|Sum{1,2}ary|Prev(ious(ly)?)?|(Last|Earlier)(\\s\\w+)?|Catch[ -]up)" +
-            PATTERN_TAIL,
+            "(^|[-\\u2013\\u2014|:.()\\[\\]])\\s*(Recap(?![a-z])(?![\\s:]+End)|(Last(\\s+(time|week|episode|season))?|Catch[ -]?up),?\\s+on(?![a-z])|" +
+            "(Summary|Previously|Previous\\s+episode|Earlier|Last\\s+(time|week|episode|season)|Catch[ -]?up|(The\\s+)?(Story|Road)\\s+so\\s+far)(?![\\s:]+End)\\s*($|[-\\u2013\\u2014|:.()\\[\\]\\u2026]))|" +
+            "(^|\\s)Previously,?\\s+(on|in)(?![a-z])",
     },
     ChapterAnalyzerCommercialPattern: {
         kind: "regex",
@@ -511,6 +530,12 @@ export const configSchema = {
         max: 16,
         description:
             "每个 FFmpeg 进程的编解码线程数。设为 0 由 FFmpeg 自动选择。降低可减少 CPU 占用，但可能减慢扫描；可通过最大并行数限制进程数量。",
+    },
+    UseHardwareDecoding: {
+        kind: "checkbox",
+        label: "硬件解码",
+        description:
+            "跟随 Jellyfin 的硬件设置，用于关键帧、回顾和黑帧区间扫描；有视频转码运行时改用软件解码。在性能较弱的核显上、或处理 10-bit HEVC 时可能更慢，长期开启前建议先实测。",
     },
     ScanTimeoutSeconds: {
         kind: "number",

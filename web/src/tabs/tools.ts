@@ -4,7 +4,6 @@ import { configStore } from "../store/config-store.ts";
 import { el } from "../components/dom.ts";
 import { confirmDialog, eraseCheckboxes } from "../components/confirm-dialog.ts";
 import { MODE_OPTIONS } from "../components/segment-editor.ts";
-import { tabWarning } from "../components/tab-warning.ts";
 
 // The Global Timestamp Type value that erases every mode. The other values are
 // the modes' SegmentType names.
@@ -89,17 +88,17 @@ export const toolsTab: Tab = {
         rebuildBtn.addEventListener("click", async () => {
             const result = await confirmDialog({
                 title: "确认重建数据库",
-                body: "确定要重建数据库吗？需要完全重启 Jellyfin 才能完成。",
+                body: "确定要重建数据库吗？",
                 confirmLabel: "重建",
             });
             if (!result) return;
             let response = await api.rebuildDatabase();
             if (response.status === 409) {
                 // The server refused because the existing database cannot be read
-                // for backup; rebuilding means starting empty.
+                // for backup; rebuilding keeps only what it could read.
                 const discard = await confirmDialog({
                     title: "无法读取数据库",
-                    body: "无法读取现有数据库以创建备份。重建将丢弃所有已保存的时间戳，并从空数据库开始。是否继续？",
+                    body: "现有数据库无法读取，无法备份。重建只会保留失败前已读到的数据，可能什么都保留不下来。继续吗？",
                     confirmLabel: "丢弃数据并重建",
                 });
                 if (!discard) return;
@@ -109,9 +108,7 @@ export const toolsTab: Tab = {
                 window.Dashboard.alert("重建数据库失败");
                 return;
             }
-            window.Dashboard.alert(
-                "数据库重建已启动，需要完全重启 Jellyfin。",
-            );
+            window.Dashboard.alert("数据库已重建");
         });
 
         const resetBtn = el(
@@ -141,9 +138,6 @@ export const toolsTab: Tab = {
             globalSelectGroup,
             globalEraseBtn,
             rebuildBtn,
-            tabWarning(
-                "重建数据库需要完全重启 Jellyfin，仅刷新管理界面无法完成。",
-            ),
             resetBtn,
         );
     },

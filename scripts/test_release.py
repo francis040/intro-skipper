@@ -28,7 +28,7 @@ class ReleaseTests(unittest.TestCase):
             data = json.loads(catalog.read_text(encoding="utf-8"))
             entry = data[0]["versions"][0]
             self.assertEqual(entry["checksum"], release.hashes(archive)[0])
-            self.assertEqual(entry["targetAbi"], "12.2.0.0")
+            self.assertEqual(entry["targetAbi"], "12.4.0.0")
             self.assertTrue(entry["timestamp"].endswith("Z"))
             self.assertIn(old, data[0]["versions"])
             before = catalog.read_bytes()

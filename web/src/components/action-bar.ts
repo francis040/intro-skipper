@@ -66,11 +66,11 @@ export function actionBar({ onScanComplete, signal }: ActionBarOptions): {
     container: HTMLElement;
     toggle: (open: boolean) => void;
     /**
-     * Forgets the previous season the moment a show is opened, so nothing can
-     * scan or erase it while the new show's seasons and episodes load.
+     * Points Scan and Erase at the season before the first await, so a caller can
+     * start it as the season starts loading without awaiting it. The season's
+     * overrides and scan state load after that. `panel` is the season panel's
+     * lifetime; the promise rejects with an AbortError once it aborts.
      */
-    prepareForShow: (showId: string) => void;
-    /** Loads the season's overrides and scan state. `panel` is the season panel's lifetime. */
     loadForSeason: (
         showId: string,
         seasonId: string,
@@ -115,7 +115,7 @@ export function actionBar({ onScanComplete, signal }: ActionBarOptions): {
     const analysisWindowDescription = el(
         "p",
         { className: "ts-action-description" },
-        "可选的单季分析限制和检测设置。留空或选择全局选项时，沿用插件设置。",
+        "按季的限制与检测设置。留空的字段会继承插件设置。",
     );
     const analysisWindowGrid = el("div", { className: "ts-analysis-window-grid" });
     analysisWindowGrid.append(
@@ -130,12 +130,18 @@ export function actionBar({ onScanComplete, signal }: ActionBarOptions): {
     const resetWindowBtn = el(
         "button",
         { className: "ts-reset-overrides", type: "button" },
-        "使用全局默认值",
+        "重置可选的按季覆盖设置",
     );
     resetWindowBtn.addEventListener(
         "click",
         () => {
-            for (const key of overrideKeys) overrides.set(key, null);
+            for (const key of overrideKeys) {
+                if (key === "PreviewFromCreditsEnd") {
+                    overrides.set(key, false);
+                } else {
+                    overrides.set(key, null);
+                }
+            }
         },
         { signal },
     );
@@ -209,8 +215,8 @@ export function actionBar({ onScanComplete, signal }: ActionBarOptions): {
     // False until the season's saved overrides arrive, and again after a failed
     // read, so Save cannot turn a transient failure into a destructive reset.
     let overridesLoaded = false;
-    // The season panel the bar currently serves. Requests for it take this signal,
-    // so a load or save abandoned by navigation stops at its next await.
+    // The season panel the bar currently serves. Its loads and the watched scan
+    // take this signal, so a load abandoned by navigation stops at its next await.
     let panel: AbortSignal = signal;
     // The scan being watched, if any. A new scan or a new season load ends it.
     let scanScope: AbortController | null = null;
@@ -246,7 +252,8 @@ export function actionBar({ onScanComplete, signal }: ActionBarOptions): {
               : "清除本季时间戳";
     }
 
-    function resetScanButton(): void {
+    function resetScanButton(scan?: AbortSignal): void {
+        if (scan && (scan.aborted || scanScope?.signal !== scan)) return;
         scanBtn.disabled = false;
         fullSeriesCheckbox.disabled = false;
         updateActionLabels();
@@ -281,26 +288,25 @@ export function actionBar({ onScanComplete, signal }: ActionBarOptions): {
 
         statusMessage.show("正在保存覆盖设置…");
 
+        // The saves finish across navigation, so a series save reaches every
+        // season. Only the report belongs to the season that asked.
         try {
             await withDashboardLoading(async () => {
                 for (const seasonId of seasonIds) {
-                    const response = await api.updateAnalyzerActions(seasonId, actions, operation);
+                    const response = await api.updateAnalyzerActions(seasonId, actions);
                     if (!response.ok) {
                         throw new Error("更新分析器覆盖设置失败");
                     }
-                    const windowResponse = await api.updateAnalysisOverrides(
-                        seasonId,
-                        values,
-                        operation,
-                    );
+                    const windowResponse = await api.updateAnalysisOverrides(seasonId, values);
                     if (!windowResponse.ok) {
                         throw new Error("更新分析范围失败");
                     }
                 }
             });
+            if (operation.aborted) return;
             statusMessage.show("覆盖设置已更新。", "success");
-        } catch (err) {
-            if (isAbortError(err)) return;
+        } catch {
+            if (operation.aborted) return;
             statusMessage.show("更新覆盖设置失败。", "error");
         }
     }
@@ -336,18 +342,30 @@ export function actionBar({ onScanComplete, signal }: ActionBarOptions): {
     // Puts the buttons back and reports how the scan ended. onScanComplete owns
     // the refresh (and may withhold it over unsaved edits), so the message must
     // not claim one.
-    async function finishScan(outcome: ScanOutcome): Promise<void> {
-        resetScanButton();
+    async function finishScan(outcome: ScanOutcome, scan: AbortSignal): Promise<void> {
+        if (scan.aborted || scanScope?.signal !== scan) return;
         if (outcome === "unavailable") {
             statusMessage.show("无法获取扫描状态，请刷新查看结果。", "warning");
+            resetScanButton(scan);
             return;
         }
-        if (outcome === "failed") {
-            statusMessage.show("扫描失败，请查看服务器日志。", "error");
-        } else {
-            statusMessage.show("扫描已完成。", "success");
+        try {
+            if (!currentIsMovie) {
+                const result = await api.getAnalysisOverrides(currentSeasonId, scan);
+                if (scan.aborted || scanScope?.signal !== scan) return;
+                if (result.ok && result.data) {
+                    overrides.setPreviewRecommendation(result.data.PreviewFromCreditsEndRecommended);
+                }
+            }
+            if (outcome === "failed") {
+                statusMessage.show("扫描失败，请查看服务器日志。", "error");
+            } else {
+                statusMessage.show("扫描已完成。", "success");
+            }
+            await Promise.resolve(onScanComplete());
+        } finally {
+            resetScanButton(scan);
         }
-        await Promise.resolve(onScanComplete());
     }
 
     async function runScan(): Promise<void> {
@@ -359,22 +377,26 @@ export function actionBar({ onScanComplete, signal }: ActionBarOptions): {
         const isSeriesScan = !currentIsMovie && fullSeriesCheckbox.checked;
         statusMessage.show("正在启动扫描…");
         try {
+            // Every season is queued before any is watched, so leaving the view
+            // cannot drop the seasons not yet queued.
+            const started = await withDashboardLoading(async () => {
+                for (const seasonId of seasonIds) {
+                    if (!(await api.scanSeason(showId, seasonId)).ok) return false;
+                }
+                return true;
+            });
+            if (scan.aborted) return;
+            if (!started) {
+                resetScanButton();
+                statusMessage.show("无法启动扫描。", "error");
+                return;
+            }
+
+            scanBtn.textContent = "正在扫描…";
             for (let index = 0; index < seasonIds.length; index++) {
                 const progress = isSeriesScan
                     ? " (" + String(index + 1) + "/" + String(seasonIds.length) + ")"
                     : "";
-                statusMessage.show("正在启动扫描" + progress + "…");
-                const response = await withDashboardLoading(() =>
-                    api.scanSeason(showId, seasonIds[index], scan),
-                );
-
-                if (!response.ok) {
-                    resetScanButton();
-                    statusMessage.show("无法启动扫描。", "error");
-                    return;
-                }
-
-                scanBtn.textContent = "正在扫描…";
                 statusMessage.show(
                     (isSeriesScan ? "正在扫描剧集" + progress : "扫描已加入队列") +
                         "…这可能需要几分钟。",
@@ -382,15 +404,16 @@ export function actionBar({ onScanComplete, signal }: ActionBarOptions): {
 
                 const outcome = await awaitScan(seasonIds[index], scan);
                 if (outcome !== "completed") {
-                    await finishScan(outcome);
+                    await finishScan(outcome, scan);
                     return;
                 }
             }
 
-            await finishScan("completed");
+            await finishScan("completed", scan);
         } catch (err) {
             if (isAbortError(err)) return;
-            resetScanButton();
+            if (scan.aborted || scanScope?.signal !== scan) return;
+            resetScanButton(scan);
             statusMessage.show("无法启动扫描。", "error");
         }
     }
@@ -398,6 +421,7 @@ export function actionBar({ onScanComplete, signal }: ActionBarOptions): {
     async function eraseTimestamps(): Promise<void> {
         const isSeriesErase = !currentIsMovie && fullSeriesCheckbox.checked;
         const label = currentIsMovie ? "电影" : isSeriesErase ? "剧集" : "季";
+        const operation = panel;
         const showId = currentShowId;
         const seasonIds = targetSeasonIds();
         const result = await abortable(
@@ -415,20 +439,23 @@ export function actionBar({ onScanComplete, signal }: ActionBarOptions): {
         statusMessage.show("正在清除时间戳…");
         try {
             for (const seasonId of seasonIds) {
-                const response = await api.eraseSeasonTimestamps(showId, seasonId, result, signal);
+                // Not signalled: a confirmed erase reaches every season even if
+                // the user leaves the tab.
+                const response = await api.eraseSeasonTimestamps(showId, seasonId, result);
                 if (!response.ok) {
-                    // Jellyfin can list seasons with no queued episodes. The
-                    // season erase endpoint reports those as 404, which is a
-                    // successful no-op for a full-series erase.
-                    if (isSeriesErase && response.status === 404) continue;
+                    if (operation.aborted) return;
+                    // The seasons before this one are erased, so show them as they are now.
+                    await Promise.resolve(onScanComplete());
                     statusMessage.show("清除时间戳失败。", "error");
                     return;
                 }
             }
+            // Only the report and the refresh belong to the season that asked.
+            if (operation.aborted) return;
             statusMessage.show("时间戳已清除。", "success");
             await Promise.resolve(onScanComplete());
         } catch (err) {
-            if (isAbortError(err)) return;
+            if (isAbortError(err) || operation.aborted) return;
             statusMessage.show("清除时间戳失败。", "error");
         } finally {
             eraseBtn.disabled = false;
@@ -454,24 +481,6 @@ export function actionBar({ onScanComplete, signal }: ActionBarOptions): {
 
         toggle(open: boolean) {
             container.classList.toggle("open", open);
-        },
-
-        prepareForShow(showId) {
-            scanScope?.abort();
-            scanScope = null;
-            currentShowId = showId;
-            currentSeasonId = "";
-            currentIsMovie = false;
-            currentSeriesSeasons = [];
-            fullSeriesCheckbox.checked = false;
-            overridesLoaded = false;
-            // No season yet: Scan and Erase stay off until loadForSeason.
-            scanBtn.disabled = true;
-            eraseBtn.disabled = true;
-            fullSeriesCheckbox.disabled = false;
-            updateActionLabels();
-            updateApplyAvailability();
-            statusMessage.clear();
         },
 
         async loadForSeason(showId, seasonId, isMovie, panelSignal, seriesSeasons) {
@@ -534,7 +543,8 @@ export function actionBar({ onScanComplete, signal }: ActionBarOptions): {
                 fullSeriesCheckbox.disabled = true;
                 scanBtn.textContent = "正在扫描…";
                 statusMessage.show("正在扫描…这可能需要几分钟。");
-                void awaitScan(seasonId, startScan()).then(finishScan).catch(ignoreAbort);
+                const scan = startScan();
+                void awaitScan(seasonId, scan).then((outcome) => finishScan(outcome, scan)).catch(ignoreAbort);
             } else if (status.data.isRunning) {
                 // Another pass is running. It does not block a scan of this season: the
                 // queue runs it once the pass ends, so the button stays enabled.
