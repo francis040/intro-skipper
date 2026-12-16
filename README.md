@@ -6,15 +6,15 @@
 
 | 项目 | 当前值 |
 | --- | --- |
-| 汉化版程序集／文件／发行版本 | `12.0.6.1` |
-| 官方基础 Tag | `12.0/v12.0.6.0` |
-| 官方基础 Commit | `da3d8d50af3418ecd1ba80c58eefa48df5b5e2b4` |
-| 官方发行 DLL 版本 | `12.0.6.0` |
-| 官方 Tag 中的源码版本 | `12.0.5.0`（官方发行工作流构建时提升为 `12.0.6.0`） |
-| Jellyfin `targetAbi` | `12.2.0.0` |
+| 汉化版程序集／文件／发行版本 | `12.0.8.1` |
+| 官方基础 Tag | `12.0/v12.0.8.0` |
+| 官方基础 Commit | `721697ae88f961200e5afee31204c35296957102` |
+| 官方发行 DLL 版本 | `12.0.8.0` |
+| 官方 Tag 中的源码版本 | `12.0.7.0`（官方发行工作流构建时提升为 `12.0.8.0`） |
+| Jellyfin `targetAbi` | `12.4.0.0` |
 | 插件 GUID | `c83d86bb-a1e0-4c35-a113-e2101cf4ee6b` |
 
-本版本沿用官方 Jellyfin `12.2.0` 依赖，不能安装到低于 `12.2.0.0` 的服务器。插件版本号的 `12.0` 前缀不代表支持所有 Jellyfin 12.x，更不代表支持 Jellyfin 10.x。
+本版本沿用官方 Jellyfin `12.4.0` 依赖，不能安装到低于 `12.4.0.0` 的服务器。插件版本号的 `12.0` 前缀不代表支持所有 Jellyfin 12.x，更不代表支持 Jellyfin 10.x。
 
 ## 汉化范围与保留内容
 
@@ -37,7 +37,7 @@ https://raw.githubusercontent.com/francis040/intro-skipper/zh-CN-12.0/manifest.j
 1. 先核对 Jellyfin 服务器版本符合 `targetAbi`，备份 Jellyfin 插件配置及 Intro Skipper 数据。服务器版本、架构和生产数据应在部署阶段单独验证。
 2. 进入 Jellyfin 管理控制台 → 插件 → 仓库，**禁用或移除官方 Intro Skipper 仓库**，同时移除其他提供相同 GUID 的第三方仓库。保留 Jellyfin 官方通用插件仓库，以及不提供此 GUID 的其他仓库。
 3. 添加上述汉化仓库，保存并刷新插件目录。
-4. 选择 `Intro Skipper 简体中文汉化版` 的 `12.0.6.1` 安装／更新，随后完整重启 Jellyfin。
+4. 选择 `Intro Skipper 简体中文汉化版` 的 `12.0.8.1` 安装／更新，随后完整重启 Jellyfin。
 5. 检查插件版本并打开配置页。旧浏览器缓存可能需要刷新或清除。
 
 **不要同时安装两份 DLL，不要删除配置文件或插件数据来切换语言。** 相同 GUID 用于保持原插件身份。此项目没有自动连接 NAS、安装插件或修改生产配置。
@@ -68,7 +68,7 @@ dotnet build IntroSkipper.sln -c Release --no-restore -p:SkipWebBuild=true
 dotnet test IntroSkipper.sln -c Release --no-build --no-restore
 node scripts/check-localization.mjs
 python scripts/test_release.py
-dotnet run --file scripts/VerifyPlugin.cs -- IntroSkipper/bin/Release/net10.0/IntroSkipper.dll 12.0.6.1
+dotnet run --file scripts/VerifyPlugin.cs -- IntroSkipper/bin/Release/net10.0/IntroSkipper.dll 12.0.8.1
 python scripts/release.py package
 ```
 
@@ -95,15 +95,15 @@ gh run list --repo francis040/intro-skipper --workflow release.yml
 
 ```powershell
 git fetch upstream --tags
-git diff '12.0/v12.0.6.0' '12.0/v12.0.7.0' -- web/src IntroSkipper/Configuration IntroSkipper/IntroSkipper.csproj
-git switch -c zh-CN-next '12.0/v12.0.7.0'
+git diff '12.0/v12.0.8.0' '12.0/v12.0.9.0' -- web/src IntroSkipper/Configuration IntroSkipper/IntroSkipper.csproj
+git switch -c zh-CN-next '12.0/v12.0.9.0'
 ```
 
-以上 `12.0.7.0` 是未来维护示例，需替换为实际存在且已核实的稳定 Tag。随后将上一汉化提交中的文字修改迁移到新源码，逐项检查新增、修改和删除的 `label`、`description`、提示、模板字符串、确认框及后端显示名称，保留新的技术标识和默认值。
+以上 `12.0.9.0` 是未来维护示例，需替换为实际存在且已核实的稳定 Tag。随后将上一汉化提交中的文字修改迁移到新源码，逐项检查新增、修改和删除的 `label`、`description`、提示、模板字符串、确认框及后端显示名称，保留新的技术标识和默认值。
 
 比较变更时，必须同时检查算法、数据库、配置、API 和 FFmpeg 变化。冲突需人工解决；禁止未经检查自动合并并发布。更新 `localization-base.json` 中的官方 Tag、Commit、实际发行 DLL 版本和 targetAbi；重新核对官方 manifest，不根据 Tag 猜测程序集版本。
 
-在官方没有占用该版本号时，官方 `12.0.7.0` 对应汉化 `12.0.7.1`。再次发布汉化修正依次使用 `.2`、`.3`，发布前检查官方及本 Fork 已用版本。不要通过修改 GUID 或虚高版本号抢占更新。
+在官方没有占用该版本号时，官方 `12.0.9.0` 对应汉化 `12.0.9.1`。再次发布汉化修正依次使用 `.2`、`.3`，发布前检查官方及本 Fork 已用版本。不要通过修改 GUID 或虚高版本号抢占更新。
 
 `Check upstream release` 每周检查一次官方 `12.0` 稳定发行，有新版本时产生失败检查供维护者注意，不创建 Issue、自动合并或自动发布。启用 GitHub Actions 失败通知即可收到提示。新基础版本迁移后，必要时同步更新脚本中的基线约束与对应测试。
 
