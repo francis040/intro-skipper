@@ -2,9 +2,11 @@
 // SPDX-FileCopyrightText: 2024-2026 rlauuzo
 // SPDX-FileCopyrightText: 2024-2026 AbandonedCart
 // SPDX-FileCopyrightText: 2024-2026 Kilian von Pflugk
+// SPDX-FileCopyrightText: 2026 mani
 // SPDX-License-Identifier: GPL-3.0-only
 
 using System.Numerics;
+using IntroSkipper.Analyzers.Credits;
 using IntroSkipper.Configuration;
 using IntroSkipper.Data;
 using IntroSkipper.Db;
@@ -22,14 +24,24 @@ namespace IntroSkipper.Analyzers;
 /// <param name="database">Segment database facade.</param>
 /// <param name="configuration">Plugin configuration, or <see langword="null"/> to use the active plugin configuration.</param>
 /// <param name="applyLocalConsensus">Whether to require local group consensus for a settled-season re-analysis.</param>
+/// <param name="hardBoundaries">Per episode, its <see cref="CreditsCandidateCombiner.HardBoundaries"/> shifted onto its fingerprint clock; a cross-alignment join keeps the cap its region's start had (<see cref="CreditsCandidateCombiner.SameCap"/>).</param>
+/// <param name="derivesPreview">Whether the season derives its Preview from the credits end; credits candidates that leave no room for one are then put to a vote (<see cref="EndBeforeSharedPreviews"/>).</param>
 internal sealed partial class ChromaprintAnalyzer(
     ILogger<ChromaprintAnalyzer> logger,
     IFFmpegService ffmpegService,
     DetectionCacheService cacheService,
     IntroSkipperDatabase database,
     PluginConfiguration? configuration = null,
-    bool applyLocalConsensus = false) : IMediaFileAnalyzer
+    bool applyLocalConsensus = false,
+    IReadOnlyDictionary<Guid, IReadOnlyList<double>>? hardBoundaries = null,
+    bool derivesPreview = false) : IMediaFileAnalyzer
 {
+    // How many episodes, the ones numbered nearest, a credits candidate that leaves no room for a
+    // derived preview is compared with again, and how many of them must share its credits audio
+    // for their ends to outvote it (EndBeforeSharedPreviews).
+    private const int PreviewVotePartners = 8;
+    private const int PreviewVoteMinimum = 3;
+
     /// <summary>
     /// Minimum duration (seconds) for a shared recap card/sting to count as a candidate.
     /// </summary>
@@ -57,6 +69,8 @@ internal sealed partial class ChromaprintAnalyzer(
     private readonly DetectionCacheService _cacheService = cacheService;
     private readonly IntroSkipperDatabase _database = database;
     private readonly bool _applyLocalConsensus = applyLocalConsensus;
+    private readonly IReadOnlyDictionary<Guid, IReadOnlyList<double>>? _hardBoundaries = hardBoundaries;
+    private readonly bool _derivesPreview = derivesPreview;
     private readonly Dictionary<Guid, Dictionary<uint, int>> _invertedIndexCache = [];
 
     // Per-episode recap inputs, reused across every pair the episode takes part in: the
@@ -96,7 +110,9 @@ internal sealed partial class ChromaprintAnalyzer(
             comparisonQueue = combinedQueue;
         }
 
-        var (seasonIntros, fingerprintFailures) = await FindCandidatesAsync(comparisonQueue, mode, cancellationToken).ConfigureAwait(false);
+        var result = await FindCandidatesAsync(comparisonQueue, mode, cancellationToken).ConfigureAwait(false);
+        var seasonIntros = result.Candidates;
+        var fingerprintFailures = result.FingerprintFailures;
         foreach (var episode in analysisQueue.Where(e => fingerprintFailures.Contains(e.EpisodeId)))
         {
             episode.SetAnalyzed(mode, EpisodeState.AnalysisFailed);
@@ -167,15 +183,16 @@ internal sealed partial class ChromaprintAnalyzer(
     /// </summary>
     /// <remarks>
     /// Compares the episodes that need analysis plus the already-analyzed ones that still
-    /// have a cached fingerprint, so a newly added episode re-derives its siblings'
-    /// candidates from the full season. Episode state is left to the caller: an episode whose
+    /// have a cached fingerprint, so a newly added episode re-derives its fingerprinted
+    /// siblings' candidates; a lone open episode is compared with the episodes numbered next
+    /// to it, cached or not. Episode state is left to the caller: an episode whose
     /// fingerprint fails gets no candidate and, when it still needed analysis, is reported in
     /// the result's failures.
     /// </remarks>
     /// <param name="analysisQueue">The season's queued media files, analyzed or not.</param>
     /// <param name="mode">Analysis mode.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>The raw candidate per episode id, in file seconds, and the episodes whose fingerprint failed; both empty when the season has nothing to compare.</returns>
+    /// <returns>The raw candidate per episode id, the episodes whose fingerprint failed, and the candidates shortened by the shared-preview vote; all empty when the season has nothing to compare.</returns>
     internal async Task<ChromaprintCandidates> FindCandidatesAsync(
         IReadOnlyList<QueuedEpisode> analysisQueue,
         AnalysisMode mode,
@@ -184,6 +201,7 @@ internal sealed partial class ChromaprintAnalyzer(
         // All intros for this season.
         var seasonIntros = new Dictionary<Guid, Segment>();
         var fingerprintFailures = new HashSet<Guid>();
+        var previewBoundaryChanges = new HashSet<Guid>();
 
         // Episodes that need analysis (not yet analyzed or not user-provided) plus already-analyzed
         // episodes that still have a fingerprint cache and can be re-analyzed.
@@ -193,7 +211,7 @@ internal sealed partial class ChromaprintAnalyzer(
 
         if (analysisQueue.Count <= 1 || episodeAnalysisQueue.All(e => e.GetAnalyzed(mode) == EpisodeState.Analyzed))
         {
-            return new ChromaprintCandidates(seasonIntros, fingerprintFailures);
+            return new ChromaprintCandidates(seasonIntros, fingerprintFailures, previewBoundaryChanges);
         }
 
         _analysisMode = mode;
@@ -341,12 +359,104 @@ internal sealed partial class ChromaprintAnalyzer(
             }
         }
 
+        // Before the consensus, so it confirms the voted range, which the neighbours' own pair
+        // matches support, rather than the region only the episode sharing its preview does.
+        if (_derivesPreview && _analysisMode == AnalysisMode.Credits)
+        {
+            previewBoundaryChanges = EndBeforeSharedPreviews(episodeAnalysisQueue, fingerprintCache, seasonIntros, cancellationToken);
+        }
+
         if (_applyLocalConsensus && (_analysisMode is AnalysisMode.Introduction or AnalysisMode.Credits))
         {
             seasonIntros = ConfirmLocalConsensus(episodeAnalysisQueue, fingerprintCache, seasonIntros, mode, cancellationToken);
         }
 
-        return new ChromaprintCandidates(seasonIntros, fingerprintFailures);
+        return new ChromaprintCandidates(seasonIntros, fingerprintFailures, previewBoundaryChanges);
+    }
+
+    /// <summary>
+    /// In a season that derives its previews from the credits end, ends a credits candidate that
+    /// leaves no room for the preview where most of the episodes numbered nearest end their match.
+    /// </summary>
+    /// <remarks>
+    /// An episode keeps the longest region any one partner shares with it (<see cref="IsBetterCandidate"/>).
+    /// Within a story arc, consecutive episodes can close on the same next-episode preview music
+    /// over different pictures, so their pair matches the ending and the preview as one region to
+    /// the end of the file, while every other episode shares only the ending. A candidate whose
+    /// tail is shorter than the derived preview minimum is compared again with up to
+    /// <see cref="PreviewVotePartners"/> episodes numbered nearest to it. Each partner whose match
+    /// overlaps the candidate by at least the minimum credits duration, so shares its credits
+    /// audio, votes with the end of its match. With at least <see cref="PreviewVoteMinimum"/>
+    /// votes, the candidate ends at the latest end a strict majority of them reach, when that
+    /// leaves a tail of a derived preview's length and at least the minimum credits duration before
+    /// it. A majority reaching the end keeps the candidate, so a season whose credits run to the end
+    /// of every file is unchanged. Only the fingerprints already extracted are compared again.
+    /// </remarks>
+    /// <param name="episodes">Episodes whose fingerprints took part in the season comparison.</param>
+    /// <param name="fingerprints">The fingerprints already extracted for those episodes; an empty one is a failed extraction.</param>
+    /// <param name="candidates">The season's credits candidates, in file seconds; ended in place.</param>
+    /// <param name="cancellationToken">Token used to stop pair comparisons.</param>
+    /// <returns>The episode ids whose candidates were shortened by the vote.</returns>
+    internal HashSet<Guid> EndBeforeSharedPreviews(
+        IReadOnlyList<QueuedEpisode> episodes,
+        IReadOnlyDictionary<Guid, uint[]> fingerprints,
+        Dictionary<Guid, Segment> candidates,
+        CancellationToken cancellationToken)
+    {
+        HashSet<Guid> changedCandidates = [];
+        _analysisMode = AnalysisMode.Credits;
+        var minimumTail = AnimePreviewDeriver.MinimumDuration(_config.MinimumPreviewDuration);
+        var minimumCredits = _config.MinimumCreditsDuration;
+        List<QueuedEpisode> usable = [.. episodes.Where(episode => fingerprints.TryGetValue(episode.EpisodeId, out var points) && points.Length > 0)];
+
+        foreach (var episode in usable)
+        {
+            var windowEnd = episode.GetFingerprintRange(AnalysisMode.Credits).End;
+            if (!candidates.TryGetValue(episode.EpisodeId, out var candidate) || windowEnd - candidate.End >= minimumTail)
+            {
+                continue;
+            }
+
+            List<double> ends = [];
+            foreach (var partner in usable
+                .Where(partner => partner.EpisodeId != episode.EpisodeId)
+                .OrderBy(partner => Math.Abs(partner.EpisodeNumber - episode.EpisodeNumber))
+                .ThenBy(partner => partner.EpisodeNumber)
+                .Take(PreviewVotePartners))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var (match, _) = CompareEpisodes(episode.EpisodeId, fingerprints[episode.EpisodeId], partner.EpisodeId, fingerprints[partner.EpisodeId]);
+                if (!match.Valid || match.Duration > GetMaximumSegmentDuration(episode))
+                {
+                    continue;
+                }
+
+                var start = match.Start + episode.CreditsFingerprintStart;
+                var end = match.End + episode.CreditsFingerprintStart;
+                if (Math.Min(end, candidate.End) - Math.Max(start, candidate.Start) >= minimumCredits)
+                {
+                    ends.Add(end);
+                }
+            }
+
+            if (ends.Count < PreviewVoteMinimum)
+            {
+                continue;
+            }
+
+            // Latest first: the end at index n/2 is reached by n/2 + 1 votes, a strict majority.
+            ends.Sort((left, right) => right.CompareTo(left));
+            var majorityEnd = ends[ends.Count / 2];
+            var tail = windowEnd - majorityEnd;
+            if (tail >= minimumTail && tail <= _config.MaximumPreviewDuration && majorityEnd - candidate.Start >= minimumCredits)
+            {
+                LogCreditsEndedBeforeSharedPreview(episode.EpisodeId, candidate.End, majorityEnd, ends.Count);
+                candidates[episode.EpisodeId] = new Segment(episode.EpisodeId, new TimeRange(candidate.Start, majorityEnd));
+                changedCandidates.Add(episode.EpisodeId);
+            }
+        }
+
+        return changedCandidates;
     }
 
     /// <summary>
@@ -622,7 +732,7 @@ internal sealed partial class ChromaprintAnalyzer(
 
         if (lhsRanges.Count > 0)
         {
-            return SelectSharedRegion(lhsId, lhsRanges, rhsId, rhsRanges, _analysisMode);
+            return SelectSharedRegion(lhsId, lhsRanges, rhsId, rhsRanges, _analysisMode, MaximumRegionDuration(Math.Min(lhsPoints.Length, rhsPoints.Length)), HardBoundaries(lhsId), HardBoundaries(rhsId));
         }
 
         LogSharedIntroNotFound(lhsId, rhsId);
@@ -647,20 +757,27 @@ internal sealed partial class ChromaprintAnalyzer(
     /// <summary>
     /// Selects which shared audio region should be returned for the given analysis mode.
     /// Recap uses the earliest qualifying shared card/sting; other modes use the longest region.
-    /// A region starting within 5 s of the episode start is snapped to 0.
+    /// Credits grow it by the regions of other alignments within the credits merge gap on the
+    /// same side in both episodes. A region starting within 5 s of the episode start is snapped to 0.
     /// </summary>
     /// <param name="lhsId">First episode id.</param>
     /// <param name="lhsRanges">First episode shared timecodes.</param>
     /// <param name="rhsId">Second episode id.</param>
     /// <param name="rhsRanges">Second episode shared timecodes, index-aligned with <paramref name="lhsRanges"/>.</param>
     /// <param name="mode">Analysis mode.</param>
+    /// <param name="maximumDuration">The longest a credits region may grow to by joining, in seconds, measured from its snapped start.</param>
+    /// <param name="lhsBoundaries">The first episode's hard boundaries on the ranges' clock; a join keeps the cap its start had.</param>
+    /// <param name="rhsBoundaries">The second episode's, likewise.</param>
     /// <returns>Segments for the first and second episodes; invalid segments when there is no pair.</returns>
     internal static (Segment Lhs, Segment Rhs) SelectSharedRegion(
         Guid lhsId,
         List<TimeRange> lhsRanges,
         Guid rhsId,
         List<TimeRange> rhsRanges,
-        AnalysisMode mode)
+        AnalysisMode mode,
+        double maximumDuration,
+        IReadOnlyList<double>? lhsBoundaries = null,
+        IReadOnlyList<double>? rhsBoundaries = null)
     {
         var pairCount = Math.Min(lhsRanges.Count, rhsRanges.Count);
         if (pairCount == 0)
@@ -684,6 +801,47 @@ internal sealed partial class ChromaprintAnalyzer(
 
         var lhs = new TimeRange(lhsRanges[selected]);
         var rhs = new TimeRange(rhsRanges[selected]);
+        var (seedLhs, seedRhs) = (lhsRanges[selected], rhsRanges[selected]);
+
+        // An end-title sequence whose styled part runs a few seconds longer in one episode matches
+        // on one alignment and the roll after it on another, so the longest region holds only the
+        // roll. A region of another alignment joins it when it lies past the same edge of the longest
+        // region in both episodes, before its start or after its end, and reaches within the gap the
+        // credits combiner merges across of the region joined so far: the combiner would merge the
+        // two were both its candidates. A longer gap in either episode is a scene that plays between
+        // them. The side is read against the longest region and the reach against the joined one,
+        // and a region may overlap the joined one, so whichever joins first, every region on a side
+        // within reach joins. Longer regions are tried first, which decides only between two joins
+        // that fit the maximum apart but not together. A region joins once, so the passes end.
+        List<int> others = [.. Enumerable.Range(0, pairCount).Where(i => i != selected).OrderByDescending(i => lhsRanges[i].Duration).ThenBy(i => lhsRanges[i].Start)];
+        for (var joined = mode == AnalysisMode.Credits; joined;)
+        {
+            joined = false;
+            foreach (var i in others.ToList())
+            {
+                var (otherLhs, otherRhs) = (lhsRanges[i], rhsRanges[i]);
+                var before = otherLhs.Start < seedLhs.Start && otherRhs.Start < seedRhs.Start
+                    && CreditsCandidateCombiner.WithinMergeGap(otherLhs.End, lhs.Start) && CreditsCandidateCombiner.WithinMergeGap(otherRhs.End, rhs.Start);
+                var after = otherLhs.End > seedLhs.End && otherRhs.End > seedRhs.End
+                    && CreditsCandidateCombiner.WithinMergeGap(lhs.End, otherLhs.Start) && CreditsCandidateCombiner.WithinMergeGap(rhs.End, otherRhs.Start);
+                if (!before && !after)
+                {
+                    continue;
+                }
+
+                var joinedLhs = new TimeRange(Math.Min(lhs.Start, otherLhs.Start), Math.Max(lhs.End, otherLhs.End));
+                var joinedRhs = new TimeRange(Math.Min(rhs.Start, otherRhs.Start), Math.Max(rhs.End, otherRhs.End));
+                if (Math.Max(SnappedDuration(joinedLhs.Start, joinedLhs.End), SnappedDuration(joinedRhs.Start, joinedRhs.End)) <= maximumDuration
+                    && CreditsCandidateCombiner.SameCap(lhsBoundaries ?? [], joinedLhs.Start, lhs.Start)
+                    && CreditsCandidateCombiner.SameCap(rhsBoundaries ?? [], joinedRhs.Start, rhs.Start))
+                {
+                    (lhs, rhs) = (joinedLhs, joinedRhs);
+                    others.Remove(i);
+                    joined = true;
+                }
+            }
+        }
+
         if (lhs.Start <= StartSnapSeconds)
         {
             lhs.Start = 0;
@@ -852,7 +1010,7 @@ internal sealed partial class ChromaprintAnalyzer(
     {
         var leftOffset = shiftAmount < 0 ? -shiftAmount : 0;
         var rightOffset = shiftAmount > 0 ? shiftAmount : 0;
-        var upperLimit = Math.Min(lhs.Length, rhs.Length) - Math.Abs(shiftAmount);
+        var upperLimit = Math.Min(lhs.Length - leftOffset, rhs.Length - rightOffset);
 
         // Sample positions on the LHS.
         List<(int Start, int End)> runs = [];
@@ -891,7 +1049,9 @@ internal sealed partial class ChromaprintAnalyzer(
             {
                 var (start, end) = (runs[i].Start, runs[i + 1].End);
                 if (Bridges(runs[i], runs[i + 1])
-                    && Math.Max(SnappedDuration(start, end), SnappedDuration(start + positionShift, end + positionShift)) <= maximumDuration)
+                    && Math.Max(
+                        SnappedDuration(start * ChromaprintConstants.SampleDuration, end * ChromaprintConstants.SampleDuration),
+                        SnappedDuration((start + positionShift) * ChromaprintConstants.SampleDuration, (end + positionShift) * ChromaprintConstants.SampleDuration)) <= maximumDuration)
                 {
                     runs[i] = (runs[i].Start, runs[i + 1].End);
                     runs.RemoveAt(i + 1);
@@ -920,6 +1080,9 @@ internal sealed partial class ChromaprintAnalyzer(
             new TimeRange((bestStart + positionShift) * ChromaprintConstants.SampleDuration, (bestEnd + positionShift) * ChromaprintConstants.SampleDuration));
     }
 
+    private IReadOnlyList<double> HardBoundaries(Guid episodeId)
+        => _hardBoundaries?.GetValueOrDefault(episodeId) ?? [];
+
     // The bound GetMaximumSegmentDuration later applies to a match. A credits fingerprint covers
     // the credits window, whose length stands in for the episode's window minus 1 s.
     private double MaximumRegionDuration(int fingerprintLength)
@@ -930,11 +1093,9 @@ internal sealed partial class ChromaprintAnalyzer(
             _ => double.MaxValue,
         };
 
-    private static double SnappedDuration(int start, int end)
-    {
-        var startSeconds = start * ChromaprintConstants.SampleDuration;
-        return (end * ChromaprintConstants.SampleDuration) - (startSeconds <= StartSnapSeconds ? 0 : startSeconds);
-    }
+    // A region's length once SelectSharedRegion snaps its start, in seconds.
+    private static double SnappedDuration(double start, double end)
+        => end - (start <= StartSnapSeconds ? 0 : start);
 
     private static bool Bridges((int Start, int End) left, (int Start, int End) right)
     {
@@ -990,6 +1151,9 @@ internal sealed partial class ChromaprintAnalyzer(
     [LoggerMessage(Level = LogLevel.Debug, Message = "{Mode} Chromaprint consensus removed {RemovedCount} candidate(s) without range-specific support from a {MinimumGroupSize}-episode local group; {ConfirmedCount} candidate(s) remain")]
     private static partial void LogCandidatesWithoutLocalConsensus(ILogger logger, AnalysisMode mode, int minimumGroupSize, int removedCount, int confirmedCount);
 
+    [LoggerMessage(Level = LogLevel.Debug, Message = "Credits of {Episode} end at {End:F2}s instead of {SharedEnd:F2}s, where most of {Votes} neighbours end their match: the rest is a preview only some share")]
+    private partial void LogCreditsEndedBeforeSharedPreview(Guid episode, double sharedEnd, double end, int votes);
+
     private readonly record struct ConsensusRangeKey(Guid EpisodeId, long StartSecond, long EndSecond);
 }
 
@@ -998,4 +1162,5 @@ internal sealed partial class ChromaprintAnalyzer(
 /// </summary>
 /// <param name="Candidates">The raw candidate per episode id, in file seconds.</param>
 /// <param name="FingerprintFailures">The episodes that still needed analysis and whose fingerprint failed.</param>
-internal sealed record ChromaprintCandidates(Dictionary<Guid, Segment> Candidates, HashSet<Guid> FingerprintFailures);
+/// <param name="PreviewBoundaryChanges">The episode ids whose candidates were shortened by the shared-preview vote.</param>
+internal sealed record ChromaprintCandidates(Dictionary<Guid, Segment> Candidates, HashSet<Guid> FingerprintFailures, HashSet<Guid> PreviewBoundaryChanges);
